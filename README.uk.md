@@ -1,6 +1,6 @@
 # NX Exchange | Криптобіржа та симулятор торгівлі
 
-[English version](./README.md)
+[Живе демо](https://marianzaiachuk.github.io/NX/) | [English version](./README.md)
 
 NX Exchange є full-stack платформою для симуляції спотової торгівлі та автоматизованих стратегій, побудованою на FastAPI, SQLAlchemy 2.0, Celery, React 18, Tailwind CSS і TradingView Lightweight Charts. Застосунок поєднує бекенд із конкурентним блокуванням транзакцій, живі ринкові графіки Binance з локальним фолбеком та автономний демо-режим для GitHub Pages.
 

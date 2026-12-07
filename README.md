@@ -1,6 +1,6 @@
 # NX Exchange | Crypto & Paper-Trading Simulator
 
-[Українська версія](./README.uk.md)
+[Live Demo](https://marianzaiachuk.github.io/NX/) | [Українська версія](./README.uk.md)
 
 NX Exchange is a full-stack crypto exchange and paper-trading simulator built with FastAPI, SQLAlchemy 2.0, Celery, React 18, Tailwind CSS, and TradingView Lightweight Charts. It combines a concurrent spot order engine, a row-locked automated strategy simulator, real-time Binance market feeds with offline fallback, and a standalone static demo mode for GitHub Pages.
 
