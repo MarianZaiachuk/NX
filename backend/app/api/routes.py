@@ -1,35 +1,54 @@
 from __future__ import annotations
 
+import re
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_current_user
+from app.core.security import get_password_hash, verify_password
 from app.db.session import get_session
+from app.models.kyc import KycRecord
+from app.models.settings import GlobalSettings
+from app.models.transaction import Deposit
+from app.models.user import User
+from app.schemas.auth import ChangeFundPasswordRequest, ChangePasswordRequest, ChangePhoneRequest
 from app.schemas.trading import (
     DelegateTradeResponse,
-    TradeStatusResponse,
-    UserStateResponse,
     GlobalSessionResponse,
     ReferralStatsResponse,
+    SpotHoldingsResponse,
+    SpotOrderRequest,
+    SpotOrderResponse,
+    SpotOrderView,
+    TradeHistoryResponse,
+    TradeStatusResponse,
+    TransferRequest,
+    UserStateResponse,
 )
 from app.services.trading import (
     InsufficientBalanceError,
-    TradeNotFoundError,
-    UserNotFoundError,
     SessionLockedError,
+    TradeNotFoundError,
     TradingError,
+    UserNotFoundError,
     create_delegated_trade,
+    execute_spot_order,
+    get_global_session,
+    get_spot_holdings,
+    get_spot_orders,
+    get_trade_history,
     get_trade_state,
     get_user_state,
     process_expired_trades,
+    to_spot_order_view,
     to_trade_view,
     utc_now,
-    get_global_session,
 )
-from app.api.deps import get_current_user
-from app.models.user import User
-from sqlalchemy import func, select
 
 router = APIRouter(tags=["trading"])
 
@@ -52,14 +71,14 @@ async def delegate_trade_to_ai(
 
     try:
         user, trade = await create_delegated_trade(session, user_id=current_user.id)
-    except TradingError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except SessionLockedError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except UserNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except InsufficientBalanceError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TradingError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     return DelegateTradeResponse(
         user_id=user.id,
@@ -116,8 +135,6 @@ async def read_user_state(
 
     return user_state_response
 
-from app.schemas.auth import ChangePhoneRequest, ChangePasswordRequest, ChangeFundPasswordRequest
-from app.core.security import verify_password, get_password_hash
 
 @router.post("/users/me/phone")
 async def bind_phone(
@@ -127,12 +144,12 @@ async def bind_phone(
 ):
     if current_user.phone:
         raise HTTPException(status_code=400, detail="Phone already bound")
-    
+
     # Check if phone already used by someone else
     existing = await session.scalar(select(User).where(User.phone == req.phone))
     if existing:
         raise HTTPException(status_code=400, detail="Phone already registered")
-        
+
     current_user.phone = req.phone
     session.add(current_user)
     await session.commit()
@@ -146,14 +163,13 @@ async def change_password(
 ):
     if not current_user.hashed_password:
         raise HTTPException(status_code=400, detail="User has no password set")
-    
+
     if not verify_password(req.old_password, current_user.hashed_password):
         raise HTTPException(status_code=400, detail="Incorrect old password")
-        
-    import re
+
     if not re.match(r"^(?=.*[A-Z])(?=.*\d)[A-Za-z\d@$!%*?&_]{8,}$", req.new_password):
         raise HTTPException(status_code=400, detail="Password does not meet requirements")
-        
+
     current_user.hashed_password = get_password_hash(req.new_password)
     session.add(current_user)
     await session.commit()
@@ -167,25 +183,18 @@ async def change_fund_password(
 ):
     if not current_user.fund_password_hashed:
         raise HTTPException(status_code=400, detail="User has no fund password set")
-        
+
     if not verify_password(req.old_fund_password, current_user.fund_password_hashed):
         raise HTTPException(status_code=400, detail="Incorrect old fund password")
-        
+
     if len(req.new_fund_password) < 6 or not req.new_fund_password.isdigit():
         raise HTTPException(status_code=400, detail="Fund password must be at least 6 digits")
-        
+
     current_user.fund_password_hashed = get_password_hash(req.new_fund_password)
     session.add(current_user)
     await session.commit()
     return {"status": "ok"}
 
-
-from app.models.settings import GlobalSettings
-from app.models.transaction import Deposit
-from decimal import Decimal
-
-from pydantic import BaseModel
-from app.models.kyc import KycRecord
 
 class KycSubmitRequest(BaseModel):
     citizenship: str
@@ -216,9 +225,9 @@ async def submit_kyc(
         selfie_image_base64=req.selfie_image
     )
     session.add(record)
-    
+
     current_user.status = "Pending"
-    
+
     await session.commit()
 
     return {"status": "ok"}
@@ -230,12 +239,12 @@ async def read_current_session(
 ) -> GlobalSessionResponse:
     settings = await session.scalar(select(GlobalSettings))
     threshold = settings.referral_deposit_threshold if settings else Decimal("500.00")
-    
+
     has_valid_referral = False
-    
+
     referrals = await session.execute(select(User).where(User.referred_by_id == current_user.id))
     referrals = referrals.scalars().all()
-    
+
     for ref in referrals:
         total_deposit = await session.scalar(
             select(func.sum(Deposit.amount))
@@ -256,7 +265,6 @@ async def read_current_session(
     )
 
 
-from decimal import Decimal
 
 @router.get("/users/me/referrals", response_model=ReferralStatsResponse)
 async def read_referral_stats(
@@ -324,7 +332,6 @@ async def read_referral_stats(
     )
 
 
-from app.schemas.trading import TransferRequest
 
 @router.post("/wallet/transfer")
 async def transfer_wallet(
@@ -334,10 +341,10 @@ async def transfer_wallet(
 ):
     if req.amount <= 0:
         raise HTTPException(status_code=400, detail="Invalid amount")
-    
+
     # lock user
     user = await session.scalar(select(User).where(User.id == current_user.id).with_for_update())
-    
+
     if req.from_wallet == "Funds" and req.to_wallet == "Spot":
         if user.balance < req.amount:
             raise HTTPException(status_code=400, detail="Insufficient funds")
@@ -350,8 +357,64 @@ async def transfer_wallet(
         user.balance += req.amount
     else:
         raise HTTPException(status_code=400, detail="Invalid wallets")
-        
+
     await session.commit()
-    
+
     return {"status": "ok", "balance": str(user.balance), "spot_balance": str(user.spot_balance)}
+
+
+@router.get("/trades/history", response_model=TradeHistoryResponse)
+async def read_trade_history(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> TradeHistoryResponse:
+    trades = await get_trade_history(session, user_id=current_user.id)
+    return TradeHistoryResponse(trades=trades)
+
+
+@router.post("/spot/order", response_model=SpotOrderResponse)
+async def place_spot_order(
+    req: SpotOrderRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> SpotOrderResponse:
+    try:
+        user, order = await execute_spot_order(
+            session,
+            user_id=current_user.id,
+            symbol=req.symbol,
+            side=req.side,
+            amount_usdt=req.amount_usdt,
+            quantity=req.quantity,
+            price=req.price,
+        )
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except InsufficientBalanceError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TradingError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return SpotOrderResponse(
+        order=to_spot_order_view(order),
+        spot_balance=user.spot_balance,
+    )
+
+
+@router.get("/spot/holdings", response_model=SpotHoldingsResponse)
+async def read_spot_holdings(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> SpotHoldingsResponse:
+    holdings = await get_spot_holdings(session, user_id=current_user.id)
+    orders = await get_spot_orders(session, user_id=current_user.id)
+    return SpotHoldingsResponse(holdings=holdings, orders=orders)
+
+
+@router.get("/spot/orders", response_model=list[SpotOrderView])
+async def read_spot_orders(
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[SpotOrderView]:
+    return await get_spot_orders(session, user_id=current_user.id)
 

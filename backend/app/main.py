@@ -6,22 +6,18 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
-from app.api.routes import router as trading_router
-from app.api.auth import router as auth_router
 from app.api.admin import router as admin_router
+from app.api.auth import router as auth_router
+from app.api.routes import router as trading_router
 from app.api.wallet import router as wallet_router
 from app.core.config import settings
 from app.db.session import engine
-from app.services.agent import agent_payout_loop
-import asyncio
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # Start background agent payout loop
-    agent_task = asyncio.create_task(agent_payout_loop())
+    settings.validate_runtime_security()
     yield
-    agent_task.cancel()
     await engine.dispose()
 
 

@@ -13,7 +13,6 @@ async def init_db():
         "ALTER TABLE users ADD COLUMN has_received_first_deposit_bonus BOOLEAN DEFAULT false;",
         "ALTER TABLE users ADD COLUMN status VARCHAR(20) DEFAULT 'Pending';",
         "ALTER TABLE users ADD COLUMN has_signals_access BOOLEAN DEFAULT false;",
-        "ALTER TABLE users ADD COLUMN has_signals_access BOOLEAN DEFAULT false;",
         "ALTER TABLE users ADD COLUMN total_deposit NUMERIC(18, 2) DEFAULT 0 NOT NULL;",
         "ALTER TABLE users ADD COLUMN spot_balance NUMERIC(18, 2) DEFAULT 0 NOT NULL;",
         "ALTER TABLE users ADD COLUMN referral_bonus_paid BOOLEAN DEFAULT false;",

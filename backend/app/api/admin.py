@@ -1,23 +1,28 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
-from pydantic import BaseModel
+import uuid
+from datetime import datetime
+from decimal import Decimal
 from typing import List
-from app.db.session import get_session
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.deps import get_current_admin
+from app.core.security import create_access_token
+from app.db.session import get_session
+from app.models.kyc import KycRecord
+from app.models.settings import GlobalSettings
+from app.models.transaction import Deposit, Withdrawal
 from app.models.user import User
 
 router = APIRouter(tags=["admin"])
 
-from decimal import Decimal
-from datetime import datetime
-import uuid
-from app.core.security import create_access_token
-from app.models.transaction import Deposit, Withdrawal
 
 class UserUpdate(BaseModel):
     status: str | None = None
     balance: Decimal | None = None
+    spot_balance: Decimal | None = None
     has_signals_access: bool | None = None
 
 class UserResponse(BaseModel):
@@ -52,11 +57,11 @@ async def get_users(
 ):
     from sqlalchemy.orm import aliased
     ReferredBy = aliased(User)
-    
+
     query = select(User, ReferredBy.referral_code.label('referred_by_code')).outerjoin(
         ReferredBy, User.referred_by_id == ReferredBy.id
     )
-    
+
     if search:
         query = query.where(
             or_(
@@ -64,21 +69,21 @@ async def get_users(
                 User.display_name.ilike(f"%{search}%")
             )
         )
-    
+
     if status_filter and status_filter.lower() != "all":
         query = query.where(User.status == status_filter)
-        
+
     # Count total for pagination
     count_query = select(func.count()).select_from(query.subquery())
     total = await session.scalar(count_query)
-    
+
     # Get paginated data
     query = query.order_by(User.created_at.desc()).offset((page - 1) * limit).limit(limit)
     result = await session.execute(query)
     rows = result.all()
-    
+
     total_pages = (total + limit - 1) // limit if total else 1
-    
+
     return PaginatedUsersResponse(
         users=[
             UserResponse(
@@ -107,7 +112,7 @@ async def update_user(
     session: AsyncSession = Depends(get_session),
 ):
     from uuid import UUID
-    
+
     try:
         user_uuid = UUID(user_id)
     except ValueError:
@@ -116,17 +121,17 @@ async def update_user(
     user = await session.scalar(select(User).where(User.id == user_uuid).with_for_update())
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-        
+
     if update_data.status is not None:
         valid_statuses = ["Pending", "Verified", "Rejected"]
         if update_data.status not in valid_statuses:
             raise HTTPException(status_code=400, detail=f"Invalid status. Must be one of: {', '.join(valid_statuses)}")
         user.status = update_data.status
-        
+
     if update_data.balance is not None:
         if update_data.balance < 0:
             raise HTTPException(status_code=400, detail="Balance cannot be negative")
-            
+
         if update_data.balance > user.balance:
             diff = update_data.balance - user.balance
             deposit = Deposit(
@@ -136,7 +141,7 @@ async def update_user(
                 payment_id=f"admin_{uuid.uuid4()}"
             )
             session.add(deposit)
-            
+
             # Update total deposit and check referral bonus
             user.total_deposit += diff
             from app.services.bonus import check_and_award_referral_bonus
@@ -151,14 +156,19 @@ async def update_user(
                 admin_note="Admin deduction"
             )
             session.add(withdrawal)
-            
+
         user.balance = update_data.balance
-        
+
+    if update_data.spot_balance is not None:
+        if update_data.spot_balance < 0:
+            raise HTTPException(status_code=400, detail="Spot balance cannot be negative")
+        user.spot_balance = update_data.spot_balance
+
     if update_data.has_signals_access is not None:
         user.has_signals_access = update_data.has_signals_access
-        
+
     await session.commit()
-    
+
     return {"message": "User updated successfully"}
 
 @router.post("/admin/users/{user_id}/impersonate")
@@ -176,11 +186,10 @@ async def impersonate_user(
     user = await session.scalar(select(User).where(User.id == user_uuid))
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-        
+
     access_token = create_access_token(subject=str(user.id))
     return {"access_token": access_token, "token_type": "bearer"}
 
-from app.models.transaction import Withdrawal
 
 class WithdrawalResponse(BaseModel):
     id: str
@@ -203,15 +212,15 @@ async def get_withdrawals(
     session: AsyncSession = Depends(get_session),
 ):
     query = select(Withdrawal, User).join(User, Withdrawal.user_id == User.id)
-    
+
     if status_filter and status_filter.lower() != "all":
         query = query.where(Withdrawal.status == status_filter)
-        
+
     query = query.order_by(Withdrawal.created_at.desc())
-    
+
     result = await session.execute(query)
     rows = result.all()
-    
+
     return [
         WithdrawalResponse(
             id=str(w.id),
@@ -241,13 +250,13 @@ async def approve_withdrawal(
     withdrawal = await session.scalar(select(Withdrawal).where(Withdrawal.id == w_id).with_for_update())
     if not withdrawal:
         raise HTTPException(status_code=404, detail="Withdrawal not found")
-        
+
     if withdrawal.status != "Pending":
         raise HTTPException(status_code=400, detail="Only pending withdrawals can be approved")
-        
+
     withdrawal.status = "Completed"
     await session.commit()
-    
+
     return {"message": "Withdrawal approved"}
 
 @router.post("/admin/withdrawals/{withdrawal_id}/reject")
@@ -265,22 +274,21 @@ async def reject_withdrawal(
     withdrawal = await session.scalar(select(Withdrawal).where(Withdrawal.id == w_id).with_for_update())
     if not withdrawal:
         raise HTTPException(status_code=404, detail="Withdrawal not found")
-        
+
     if withdrawal.status != "Pending":
         raise HTTPException(status_code=400, detail="Only pending withdrawals can be rejected")
-        
+
     withdrawal.status = "Rejected"
-    
+
     # Refund user balance
     user = await session.scalar(select(User).where(User.id == withdrawal.user_id).with_for_update())
     if user:
         user.spot_balance += withdrawal.amount
-        
+
     await session.commit()
-    
+
     return {"message": "Withdrawal rejected and funds returned to user"}
 
-from app.models.settings import GlobalSettings
 
 class SettingsUpdate(BaseModel):
     referral_deposit_threshold: Decimal | None = None
@@ -304,7 +312,6 @@ async def get_settings(
         await session.refresh(settings)
     return settings
 
-from app.models.kyc import KycRecord
 
 @router.get("/admin/users/{user_id}/kyc")
 async def get_user_kyc(
@@ -315,7 +322,7 @@ async def get_user_kyc(
     kyc = await session.scalar(select(KycRecord).where(KycRecord.user_id == user_id))
     if not kyc:
         return None
-        
+
     return {
         "citizenship": kyc.citizenship,
         "full_name": kyc.full_name,
@@ -336,12 +343,12 @@ async def update_settings(
     if not settings:
         settings = GlobalSettings()
         session.add(settings)
-    
+
     if update_data.referral_deposit_threshold is not None:
         if update_data.referral_deposit_threshold < 0:
             raise HTTPException(status_code=400, detail="Threshold cannot be negative")
         settings.referral_deposit_threshold = update_data.referral_deposit_threshold
-        
+
     await session.commit()
     await session.refresh(settings)
     return settings

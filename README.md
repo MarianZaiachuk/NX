@@ -1,83 +1,79 @@
-[Українською](README.uk.md)
+# NX Exchange | Crypto & Paper-Trading Simulator
 
-# NX
+[Українська версія](./README.uk.md)
 
-Crypto exchange simulator with an async FastAPI backend, PostgreSQL, Celery/Redis worker, and a mobile-first React frontend.
+NX Exchange is a full-stack crypto exchange and paper-trading simulator built with FastAPI, SQLAlchemy 2.0, Celery, React 18, Tailwind CSS, and TradingView Lightweight Charts. It combines a concurrent spot order engine, a row-locked automated strategy simulator, real-time Binance market feeds with offline fallback, and a standalone static demo mode for GitHub Pages.
 
-**Live demo:** [marianzaiachuk.github.io/NX](https://marianzaiachuk.github.io/NX/) — static GitHub Pages build using a browser `localStorage` mock API (`VITE_DEMO_MODE=true`) and public Binance market data.
+## Key Engineering Highlights
 
-## Architecture
+- **Spot Market Engine:** `POST /api/spot/order`, `GET /api/spot/holdings`, and `GET /api/spot/orders` execute simulated BUY/SELL market orders with row-level `SELECT ... FOR UPDATE` locking, weighted average entry price tracking in `spot_holdings`, and immutable execution records in `spot_orders`.
+- **Concurrent Timed Settlement:** The timed vault simulator (`POST /api/trades/delegate`) and worker task (`process_expired_trades`) use PostgreSQL `FOR UPDATE SKIP LOCKED` together with deterministic UUID-sorted user locking to settle expired runs without race conditions or deadlocks.
+- **Security Hardening:**
+  - Strict HMAC-SHA512 webhook verification with `hmac.compare_digest` and explicit HTTP 503 failure when `NOWPAYMENTS_IPN_SECRET` is unset.
+  - Safe JWT `sub` UUID parsing (HTTP 401 on malformed tokens instead of HTTP 500) and `secrets.randbelow` OTP/UID generation.
+  - Sliding-window in-memory `RateLimiter` on authentication endpoints (`/auth/send-code` and `/auth/login`).
+  - Production startup guard (`validate_runtime_security`) rejecting default dev JWT signing secrets.
+- **Apple-Inspired UI/UX (EN / UA, Light / Dark):** Desktop sidebar and mobile tab bar workspace supporting live Binance OHLC candlesticks, instant pair and timeframe switching (`1m`, `5m`, `15m`, `1h`, `4h`), live order book ladder, and a built-in Paper USDT Faucet (`+$1,000`).
+- **Automated Tests & CI:** 13 async `pytest` integration tests running on in-memory SQLite (`aiosqlite`) plus `ruff` linting via `.github/workflows/ci.yml`.
 
-- **Backend (`backend/`)**: FastAPI, SQLAlchemy async + `asyncpg`, JWT authentication, Celery + Redis beat worker.
-- **Frontend (`frontend/`)**: React 18, Vite, Tailwind CSS, Framer Motion, TradingView Lightweight Charts.
+## Tech Stack
 
-### Concurrency & Database
+- **Backend:** Python 3.11, FastAPI, Pydantic v2, SQLAlchemy 2.0 (Async), Alembic, PostgreSQL (`asyncpg`), Celery + Beat (`redis`).
+- **Frontend:** React 18, Vite, Tailwind CSS, TradingView `lightweight-charts`, Lucide Icons, React Router v6.
+- **Testing & Quality:** `pytest`, `pytest-asyncio`, `aiosqlite`, `httpx`, `ruff`, GitHub Actions CI.
 
-Core models live in `backend/app/models` (`User`, `Trade`, `Deposit`, `Withdrawal`, `KycRecord`, `GlobalSettings`). Trade execution and payout settlement in `backend/app/services/trading.py`:
+## Repository Layout
 
-- Trade creation locks the user row with `SELECT ... FOR UPDATE`, deducts the stake (`$9.00`), inserts an `IN_PROGRESS` trade, and commits immediately.
-- Expired trades are claimed by Celery (`trades.close_expired` every minute) with `FOR UPDATE SKIP LOCKED` so multiple workers don't process the same trade twice.
-- User rows are locked in deterministic UUID order during batch payouts to avoid deadlocks.
-- `asyncpg` pool defaults: `pool_size=20`, `max_overflow=40`, `pool_pre_ping=True`, `READ COMMITTED`.
-
-### Main API Endpoints
-
-- `POST /api/auth/login`, `POST /api/auth/register` — JWT auth
-- `GET /api/users/me/state` — current balances, active/latest trade, and profile state
-- `POST /api/trades/delegate` — deduct `$9.00` and start a simulated trade
-- `GET /api/trades/status/{trade_id}` — check trade state (closes trade if already expired)
-- `POST /api/wallet/transfer`, `POST /api/wallet/deposit`, `POST /api/wallet/withdraw`, `GET /api/wallet/history`
-- `GET /api/admin/users`, `PATCH /api/admin/users/{user_id}`, `GET /api/admin/withdrawals`, `GET /api/admin/settings`
-
-## Local Setup
-
-Start PostgreSQL and Redis:
-
-```bash
-docker compose up -d db redis
+```text
+NX/
+├── .github/workflows/ci.yml    # Backend ruff + pytest and frontend demo build checks
+├── DESIGN.md                   # UI design tokens and typography rules
+├── docker-compose.yml          # PostgreSQL, Redis, FastAPI, and Celery worker + beat
+├── backend/
+│   ├── app/
+│   │   ├── api/                # auth, routes (spot + strategy), wallet, admin, deps
+│   │   ├── core/               # config, security, ratelimit
+│   │   ├── models/             # portable SQLAlchemy models (User, Trade, SpotHolding, SpotOrder, etc.)
+│   │   ├── schemas/            # Pydantic request/response contracts
+│   │   ├── services/           # trading execution & settlement logic
+│   │   └── worker/             # Celery app & 60s Beat expiration task
+│   └── tests/                  # pytest test suite (auth, spot, trading, wallet security, admin)
+└── frontend/
+    └── src/
+        ├── components/         # Layout, BottomNav, PriceChart, Wallet modals
+        ├── context/            # AuthContext, LanguageContext, ThemeContext
+        ├── lib/                # api client, demoBackend fetch interceptor, i18n, markets
+        └── pages/              # Overview, Markets, TradingTerminal, Portfolio, Account, Admin
 ```
 
-Backend:
+## Quick Start
+
+### 1. Run Backend Checks & Tests
 
 ```bash
 cd backend
 python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env
-python -m scripts.init_db
-python -m scripts.seed_demo
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+ruff check app tests
+pytest -v
 ```
 
-Worker:
+### 2. Run Full Stack with Docker
 
 ```bash
-cd backend
-.venv\Scripts\activate
-celery -A app.worker.celery_app worker --beat --loglevel=info
+docker compose up --build
 ```
 
-Frontend:
+Backend API runs on `http://localhost:8000` (Swagger docs at `/docs`), and frontend runs on Vite or your reverse proxy.
+
+### 3. Build & Preview Static Demo Mode (No Backend Required)
 
 ```bash
 cd frontend
-npm install
-copy .env.example .env
-npm run dev
+npm ci
+VITE_DEMO_MODE=true VITE_BASE_PATH=/ npm run build
+npm run preview
 ```
 
-Open `http://localhost:5173`. Or run the whole stack with `docker compose up -d --build`.
-
-## Static Demo Build
-
-To build the serverless demo (used on `gh-pages`):
-
-```bash
-cd frontend
-VITE_DEMO_MODE=true VITE_BASE_PATH=/NX/ npm run build
-```
-
-## License
-
-[MIT](LICENSE)
+In Demo Mode, a `window.fetch` interceptor persists virtual Spot (`$8,000`), Strategy Vault (`$2,000`), initial `BTC`/`ETH` holdings, spot order history, and 10-second strategy settlements in `localStorage`.

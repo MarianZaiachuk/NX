@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -86,4 +87,44 @@ class ReferralStatsResponse(MoneyModel):
     level_1: list[ReferredUser]
     level_2: list[ReferredUser]
     level_3: list[ReferredUser]
+
+
+class SpotOrderRequest(BaseModel):
+    symbol: str
+    side: Literal["BUY", "SELL"]
+    amount_usdt: Decimal | None = None
+    quantity: Decimal | None = None
+    price: Decimal | None = None
+
+
+class SpotHoldingView(MoneyModel):
+    asset: str
+    quantity: Decimal
+    avg_entry_price: Decimal
+
+
+class SpotOrderView(MoneyModel):
+    id: UUID
+    symbol: str
+    asset: str
+    side: str
+    quantity: Decimal
+    price: Decimal
+    notional_usdt: Decimal
+    fee_usdt: Decimal
+    created_at: datetime
+
+
+class SpotOrderResponse(MoneyModel):
+    order: SpotOrderView
+    spot_balance: Decimal
+
+
+class SpotHoldingsResponse(MoneyModel):
+    holdings: list[SpotHoldingView]
+    orders: list[SpotOrderView]
+
+
+class TradeHistoryResponse(MoneyModel):
+    trades: list[TradeView]
 

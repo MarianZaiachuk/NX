@@ -1,13 +1,14 @@
+from uuid import UUID
+
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-import jwt
-from uuid import UUID
 
 from app.core.config import settings
 from app.db.session import get_session
 from app.models.user import User
-from sqlalchemy import select
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.api_prefix}/auth/login")
 
@@ -22,13 +23,14 @@ async def get_current_user(
     )
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
-        user_id: str = payload.get("sub")
-        if user_id is None:
+        user_id_raw: str | None = payload.get("sub")
+        if not user_id_raw:
             raise credentials_exception
+        parsed_user_id = UUID(user_id_raw)
     except Exception:
         raise credentials_exception
-        
-    user = await session.scalar(select(User).where(User.id == UUID(user_id)))
+
+    user = await session.scalar(select(User).where(User.id == parsed_user_id))
     if user is None:
         raise credentials_exception
     return user

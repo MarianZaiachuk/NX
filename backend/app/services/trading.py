@@ -2,15 +2,28 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from uuid import UUID
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models import Trade, TradeStatus, User
-from app.schemas.trading import TradeView, UserStateResponse
+from app.models import SpotHolding, SpotOrder, Trade, TradeStatus, User
+from app.schemas.trading import SpotHoldingView, SpotOrderView, TradeView, UserStateResponse
+
+SUPPORTED_SPOT_PRICES: dict[str, Decimal] = {
+    "BTCUSDT": Decimal("96420.00"),
+    "ETHUSDT": Decimal("2845.50"),
+    "SOLUSDT": Decimal("194.20"),
+    "BNBUSDT": Decimal("642.10"),
+    "XRPUSDT": Decimal("2.48"),
+    "ADAUSDT": Decimal("0.78"),
+    "DOGEUSDT": Decimal("0.26"),
+    "AVAXUSDT": Decimal("26.40"),
+    "LINKUSDT": Decimal("18.90"),
+    "DOTUSDT": Decimal("4.95"),
+}
 
 
 class TradingError(Exception):
@@ -26,6 +39,10 @@ class TradeNotFoundError(TradingError):
 
 
 class InsufficientBalanceError(TradingError):
+    pass
+
+
+class SessionLockedError(TradingError):
     pass
 
 
@@ -46,61 +63,31 @@ def to_trade_view(trade: Trade) -> TradeView:
     )
 
 
-class SessionLockedError(TradingError):
-    pass
+def to_spot_order_view(order: SpotOrder) -> SpotOrderView:
+    return SpotOrderView(
+        id=order.id,
+        symbol=order.symbol,
+        asset=order.asset,
+        side=order.side,
+        quantity=order.quantity,
+        price=order.price,
+        notional_usdt=order.notional_usdt,
+        fee_usdt=order.fee_usdt,
+        created_at=order.created_at,
+    )
 
-def get_global_session(has_referral_deposit_met: bool = False, has_signals_access: bool = False) -> tuple[bool, datetime, datetime, bool]:
-    """Returns (is_active, session_start, session_end, is_locked).
-    
-    Strict schedule: 12:00, 16:00, 20:00 (each 25 mins).
-    20:00 session requires has_referral_deposit_met=True or has_signals_access=True.
-    """
+
+def get_global_session(
+    has_referral_deposit_met: bool = True,
+    has_signals_access: bool = True,
+) -> tuple[bool, datetime, datetime, bool]:
+    """Return 24/7 open simulator window (is_active, session_start, session_end, is_locked)."""
+    del has_referral_deposit_met, has_signals_access
     now = utc_now()
-    hour = now.hour
-    minute = now.minute
-    base_time = now.replace(second=0, microsecond=0)
-    
-    # Define session windows (9, 13, 17 in UTC corresponds to 12, 16, 20 in UTC+3 Kyiv time)
-    session_hours = [9, 13, 17]
-    
-    current_session_hour = None
-    next_session_hour = None
-    
-    # Find current or next session
-    for s_hour in session_hours:
-        if hour == s_hour and 0 <= minute < 25:
-            current_session_hour = s_hour
-            break
-        elif hour < s_hour or (hour == s_hour and minute < 0):
-            next_session_hour = s_hour
-            break
-            
-    if current_session_hour is None and next_session_hour is None:
-        # It's past 17:25, next session is 09:00 tomorrow
-        is_active = False
-        start = base_time.replace(hour=9, minute=0) + timedelta(days=1)
-        end = base_time.replace(hour=9, minute=25) + timedelta(days=1)
-        target_hour = 9
-    elif current_session_hour is not None:
-        is_active = True
-        start = base_time.replace(hour=current_session_hour, minute=0)
-        end = base_time.replace(hour=current_session_hour, minute=25)
-        target_hour = current_session_hour
-    else:
-        is_active = False
-        start = base_time.replace(hour=next_session_hour, minute=0)
-        end = base_time.replace(hour=next_session_hour, minute=25)
-        target_hour = next_session_hour
-        
-    # Lock logic for VIP 20:00 (17:00 UTC) session
-    is_locked = False
-    if target_hour == 17 and not has_referral_deposit_met and not has_signals_access:
-        is_locked = True
-        is_active = False
-        
-    return is_active, start, end, is_locked
+    start = now.replace(minute=0, second=0, microsecond=0)
+    end = start + timedelta(hours=1)
+    return True, start, end, False
 
-from sqlalchemy import func
 
 async def create_delegated_trade(
     session: AsyncSession,
@@ -111,49 +98,42 @@ async def create_delegated_trade(
         select(User)
         .where(User.id == user_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     user = user_result.scalar_one_or_none()
     if user is None:
         raise UserNotFoundError(f"User {user_id} was not found")
 
-    user_referrals = await session.scalar(select(func.count(User.id)).where(User.referred_by_id == user_id)) or 0
-    is_active, session_start, _, is_locked = get_global_session(user_referrals, user.has_signals_access)
-    unlock_time = utc_now() + timedelta(minutes=1)
-    
+    is_active, _, _, is_locked = get_global_session()
     if is_locked:
-        raise SessionLockedError("The 20:00 VIP session is locked. Invite 1 friend to unlock.")
+        raise SessionLockedError("Strategy window is locked.")
     if not is_active:
-        raise TradingError("Trading is currently disabled until the next session starts.")
+        raise TradingError("Strategy simulator is currently paused.")
 
-    # Check active trades
     active_trade = await session.scalar(
         select(Trade).where(Trade.user_id == user_id, Trade.status == TradeStatus.IN_PROGRESS).limit(1)
     )
     if active_trade:
-        raise TradingError("У вас вже є активна угода. Зачекайте її завершення.")
+        raise TradingError("An active strategy run is already in progress.")
 
-    # Check if user already took a trade in this specific session
-    trade_in_session = await session.scalar(
-        select(Trade).where(Trade.user_id == user_id, Trade.created_at >= session_start).limit(1)
-    )
-    if trade_in_session:
-        raise TradingError("Ви вже використали сигнал цієї сесії. Дочекайтеся наступного!")
-
-    # Check daily limit (4 trades max)
     today_start = datetime.combine(utc_now().date(), datetime.min.time(), tzinfo=timezone.utc)
     trades_today = await session.scalar(
         select(func.count(Trade.id))
         .where(Trade.user_id == user_id, Trade.created_at >= today_start)
     ) or 0
-    if trades_today >= 4:
-        raise TradingError("Денний ліміт угод (4/4) вичерпано. Приходьте завтра!")
+    if trades_today >= 20:
+        raise TradingError("Daily simulator run limit (20/20) reached. Try again tomorrow.")
 
     stake = (user.balance * Decimal("0.02")).quantize(Decimal("0.01"))
-    profit = (user.balance * Decimal("0.01")).quantize(Decimal("0.01"))
+    if stake < Decimal("1.00") and user.balance >= Decimal("1.00"):
+        stake = min(user.balance, settings.trade_stake_amount)
+    profit = (stake * Decimal("0.50")).quantize(Decimal("0.01"))
     payout = stake + profit
 
     if user.balance < stake or stake <= 0:
-        raise InsufficientBalanceError("Not enough balance to delegate this trade")
+        raise InsufficientBalanceError("Insufficient strategy vault balance to run this simulation.")
+
+    unlock_time = utc_now() + timedelta(minutes=settings.trade_duration_minutes)
 
     user.balance -= stake
     trade = Trade(
@@ -192,12 +172,14 @@ async def get_user_state(session: AsyncSession, *, user_id: UUID) -> UserStateRe
             .limit(1)
         )
     ).scalar_one_or_none()
-    
+
+    today_start = datetime.combine(utc_now().date(), datetime.min.time(), tzinfo=timezone.utc)
     today_profit = await session.scalar(
         select(func.sum(Trade.profit_amount))
         .where(
-            Trade.user_id == user_id, 
+            Trade.user_id == user_id,
             Trade.status == TradeStatus.COMPLETED,
+            Trade.completed_at >= today_start,
         )
     ) or Decimal("0.00")
 
@@ -214,11 +196,11 @@ async def get_user_state(session: AsyncSession, *, user_id: UUID) -> UserStateRe
         total_deposit=user.total_deposit,
         today_profit=today_profit,
         is_admin=user.is_admin,
-        has_signals_access=user.has_signals_access,
+        has_signals_access=True,
         agent_level=getattr(user, "agent_level", 0),
         active_trade=to_trade_view(active_trade) if active_trade else None,
         latest_trade=to_trade_view(latest_trade) if latest_trade else None,
-        server_time=utc_now()
+        server_time=utc_now(),
     )
 
 
@@ -236,6 +218,174 @@ async def get_trade_state(session: AsyncSession, *, user_id: UUID, trade_id: UUI
         raise TradeNotFoundError(f"Trade {trade_id} was not found")
 
     return user, trade
+
+
+async def get_trade_history(session: AsyncSession, *, user_id: UUID, limit: int = 50) -> list[TradeView]:
+    trades = (
+        await session.scalars(
+            select(Trade)
+            .where(Trade.user_id == user_id)
+            .order_by(Trade.created_at.desc())
+            .limit(limit)
+        )
+    ).all()
+    return [to_trade_view(trade) for trade in trades]
+
+
+async def execute_spot_order(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    symbol: str,
+    side: str,
+    amount_usdt: Decimal | None = None,
+    quantity: Decimal | None = None,
+    price: Decimal | None = None,
+) -> tuple[User, SpotOrder]:
+    """Execute a simulated spot market BUY or SELL order with row locking."""
+    normalized_symbol = symbol.strip().upper()
+    if normalized_symbol not in SUPPORTED_SPOT_PRICES:
+        raise TradingError(f"Unsupported spot symbol: {symbol}")
+
+    normalized_side = side.strip().upper()
+    if normalized_side not in {"BUY", "SELL"}:
+        raise TradingError("Side must be BUY or SELL")
+
+    exec_price = price if price is not None else SUPPORTED_SPOT_PRICES[normalized_symbol]
+    if exec_price <= 0:
+        raise TradingError("Execution price must be positive")
+    exec_price = exec_price.quantize(Decimal("0.0001"))
+
+    asset = normalized_symbol.removesuffix("USDT")
+
+    user = await session.scalar(
+        select(User).where(User.id == user_id).with_for_update()
+    )
+    if user is None:
+        raise UserNotFoundError(f"User {user_id} was not found")
+
+    holding = await session.scalar(
+        select(SpotHolding)
+        .where(SpotHolding.user_id == user_id, SpotHolding.asset == asset)
+        .with_for_update()
+    )
+
+    if normalized_side == "BUY":
+        if amount_usdt is not None:
+            if amount_usdt <= 0:
+                raise TradingError("Order amount must be positive")
+            notional = amount_usdt.quantize(Decimal("0.01"))
+            qty = (notional / exec_price).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+        elif quantity is not None:
+            if quantity <= 0:
+                raise TradingError("Order quantity must be positive")
+            qty = quantity.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+            notional = (qty * exec_price).quantize(Decimal("0.01"))
+        else:
+            raise TradingError("Either amount_usdt or quantity is required")
+
+        if qty <= 0 or notional < Decimal("1.00"):
+            raise TradingError("Minimum spot order size is 1.00 USDT")
+
+        fee = (notional * settings.spot_fee_rate).quantize(Decimal("0.0001"))
+        total_debit = (notional + fee).quantize(Decimal("0.01"))
+        if user.spot_balance < total_debit:
+            raise InsufficientBalanceError("Insufficient USDT spot balance")
+
+        user.spot_balance = (user.spot_balance - total_debit).quantize(Decimal("0.01"))
+
+        if holding is None:
+            holding = SpotHolding(
+                user_id=user.id,
+                asset=asset,
+                quantity=qty,
+                avg_entry_price=exec_price,
+            )
+            session.add(holding)
+        else:
+            existing_cost = holding.quantity * holding.avg_entry_price
+            new_cost = qty * exec_price
+            total_qty = (holding.quantity + qty).quantize(Decimal("0.00000001"))
+            holding.avg_entry_price = ((existing_cost + new_cost) / total_qty).quantize(Decimal("0.0001"))
+            holding.quantity = total_qty
+    else:
+        if holding is None or holding.quantity <= 0:
+            raise InsufficientBalanceError(f"No {asset} balance available to sell")
+
+        if quantity is not None:
+            if quantity <= 0:
+                raise TradingError("Order quantity must be positive")
+            qty = quantity.quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+        elif amount_usdt is not None:
+            if amount_usdt <= 0:
+                raise TradingError("Order amount must be positive")
+            qty = (amount_usdt / exec_price).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
+        else:
+            raise TradingError("Either quantity or amount_usdt is required")
+
+        if qty <= 0:
+            raise TradingError("Sell quantity is too small")
+        if holding.quantity < qty:
+            raise InsufficientBalanceError(f"Insufficient {asset} holdings")
+
+        notional = (qty * exec_price).quantize(Decimal("0.01"))
+        if notional < Decimal("1.00"):
+            raise TradingError("Minimum spot order size is 1.00 USDT")
+
+        fee = (notional * settings.spot_fee_rate).quantize(Decimal("0.0001"))
+        net_credit = max(Decimal("0.00"), (notional - fee).quantize(Decimal("0.01")))
+        user.spot_balance = (user.spot_balance + net_credit).quantize(Decimal("0.01"))
+
+        remaining_qty = (holding.quantity - qty).quantize(Decimal("0.00000001"))
+        if remaining_qty <= Decimal("0"):
+            await session.delete(holding)
+        else:
+            holding.quantity = remaining_qty
+
+    order = SpotOrder(
+        user_id=user.id,
+        symbol=normalized_symbol,
+        asset=asset,
+        side=normalized_side,
+        quantity=qty,
+        price=exec_price,
+        notional_usdt=notional,
+        fee_usdt=fee,
+    )
+    session.add(order)
+    await session.commit()
+    await session.refresh(order)
+    return user, order
+
+
+async def get_spot_holdings(session: AsyncSession, *, user_id: UUID) -> list[SpotHoldingView]:
+    rows = (
+        await session.scalars(
+            select(SpotHolding)
+            .where(SpotHolding.user_id == user_id, SpotHolding.quantity > 0)
+            .order_by(SpotHolding.asset.asc())
+        )
+    ).all()
+    return [
+        SpotHoldingView(
+            asset=row.asset,
+            quantity=row.quantity,
+            avg_entry_price=row.avg_entry_price,
+        )
+        for row in rows
+    ]
+
+
+async def get_spot_orders(session: AsyncSession, *, user_id: UUID, limit: int = 50) -> list[SpotOrderView]:
+    rows = (
+        await session.scalars(
+            select(SpotOrder)
+            .where(SpotOrder.user_id == user_id)
+            .order_by(SpotOrder.created_at.desc())
+            .limit(limit)
+        )
+    ).all()
+    return [to_spot_order_view(row) for row in rows]
 
 
 def _expired_trade_stmt(*, trade_id: UUID | None, batch_size: int) -> Select[tuple[Trade]]:
@@ -260,17 +410,7 @@ async def process_expired_trades(
     trade_id: UUID | None = None,
     batch_size: int | None = None,
 ) -> int:
-    """Close expired trades and credit payouts with row-level locks.
-
-    Deadlock prevention strategy:
-    - Workers claim trade rows with FOR UPDATE SKIP LOCKED, so duplicate workers
-      do not contend over the same trade.
-    - Affected users are locked in deterministic UUID order before balances are
-      updated. Deterministic lock ordering avoids cycles when batches overlap.
-    - The transaction stays short: no network calls, sleeps, or CPU-heavy work
-      while database locks are held.
-    """
-
+    """Close expired trades and credit payouts with deterministic user lock ordering."""
     limit = batch_size or settings.trade_batch_size
     now = utc_now()
 
@@ -291,6 +431,7 @@ async def process_expired_trades(
             .where(User.id.in_(user_ids))
             .order_by(User.id.asc())
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalars().all()
     users_by_id = {user.id: user for user in users}
@@ -304,6 +445,4 @@ async def process_expired_trades(
         trade.completed_at = now
 
     await session.commit()
-
     return len(trades)
-

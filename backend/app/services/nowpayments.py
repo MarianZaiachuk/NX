@@ -1,5 +1,7 @@
-import httpx
 from decimal import Decimal
+
+import httpx
+
 from app.core.config import settings
 
 NOWPAYMENTS_API_URL = "https://api.nowpayments.io/v1"
@@ -19,7 +21,7 @@ class NowPaymentsService:
             "order_id": order_id,
             "order_description": order_description,
         }
-        
+
         async with httpx.AsyncClient() as client:
             response = await client.post(f"{NOWPAYMENTS_API_URL}/payment", json=payload, headers=headers)
             response.raise_for_status()

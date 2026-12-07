@@ -1,103 +1,134 @@
-import { createContext, useContext, useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { getSpotHoldings, getTradeHistory, getUserState, loginUser, registerUser, sendVerificationCode } from "../lib/api";
+import { IS_DEMO_MODE } from "../lib/demoBackend";
+import { fetchLiveTickers, MARKET_CATALOG } from "../lib/markets";
 
-const AuthContext = createContext();
+const AuthContext = createContext(null);
+
+function resolveInitialToken() {
+  const existing = localStorage.getItem("token");
+  if (existing) return existing;
+  if (IS_DEMO_MODE && localStorage.getItem("nx:demo:logged_out") !== "true") {
+    localStorage.setItem("token", "demo-jwt-token");
+    return "demo-jwt-token";
+  }
+  return null;
+}
 
 export function AuthProvider({ children }) {
-  const [token, setToken] = useState(localStorage.getItem('token'));
+  const [token, setToken] = useState(resolveInitialToken);
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const navigate = useNavigate();
+  const [holdings, setHoldings] = useState([]);
+  const [spotOrders, setSpotOrders] = useState([]);
+  const [tradeHistory, setTradeHistory] = useState([]);
+  const [markets, setMarkets] = useState(MARKET_CATALOG);
+  const [tickerSource, setTickerSource] = useState("offline");
+  const [loading, setLoading] = useState(() => Boolean(resolveInitialToken()));
 
-  useEffect(() => {
-    if (token) {
-      localStorage.setItem('token', token);
-      fetchUser();
-    } else {
-      localStorage.removeItem('token');
+  const logout = useCallback(() => {
+    localStorage.removeItem("token");
+    if (IS_DEMO_MODE) {
+      localStorage.setItem("nx:demo:logged_out", "true");
+    }
+    setToken(null);
+    setUser(null);
+    setHoldings([]);
+    setSpotOrders([]);
+    setTradeHistory([]);
+  }, []);
+
+  const refreshPortfolioData = useCallback(async (activeToken = localStorage.getItem("token")) => {
+    if (!activeToken) {
       setUser(null);
       setLoading(false);
+      return null;
     }
-  }, [token]);
-
-  const fetchUser = async () => {
     try {
-      const res = await fetch(`/api/users/me/state`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setUser(data);
-      } else if (res.status === 401) {
-        // Only log out if token is specifically invalid
-        setToken(null);
-      }
-      // If res.status is 502, 500, etc., we just leave the token alone.
-    } catch (err) {
-      console.error("Network error fetching user:", err);
-      // DO NOT setToken(null) on network errors (e.g., when backend is restarting)
-      // Otherwise users get logged out randomly.
+      const [userData, spotData, historyData] = await Promise.all([
+        getUserState(),
+        getSpotHoldings().catch(() => ({ holdings: [], orders: [] })),
+        getTradeHistory().catch(() => ({ trades: [] })),
+      ]);
+      setUser(userData);
+      setHoldings(spotData?.holdings || []);
+      setSpotOrders(spotData?.orders || []);
+      setTradeHistory(historyData?.trades || []);
+      return userData;
+    } catch {
+      logout();
+      return null;
     } finally {
       setLoading(false);
     }
-  };
+  }, [logout]);
+
+  useEffect(() => {
+    if (token) {
+      refreshPortfolioData(token);
+    } else {
+      setLoading(false);
+    }
+  }, [token, refreshPortfolioData]);
+
+  useEffect(() => {
+    let active = true;
+    const syncTickers = async () => {
+      const result = await fetchLiveTickers();
+      if (!active) return;
+      setMarkets(result.markets);
+      setTickerSource(result.source);
+    };
+    syncTickers();
+    const timer = setInterval(syncTickers, 12000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   const login = async (email, password) => {
-    const res = await fetch(`/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password })
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setToken(data.access_token);
-      return true;
-    }
-    throw new Error(data.detail || 'Login failed');
+    const data = await loginUser(email, password);
+    localStorage.setItem("token", data.access_token);
+    localStorage.removeItem("nx:demo:logged_out");
+    setToken(data.access_token);
+    await refreshPortfolioData(data.access_token);
+    return data;
   };
 
   const register = async (displayName, email, password, fundPassword, code, referralCode) => {
-    const res = await fetch(`/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ 
-        display_name: displayName, 
-        email, 
-        password, 
-        fund_password: fundPassword,
-        code,
-        referral_code: referralCode 
-      })
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setToken(data.access_token);
-      return true;
-    }
-    throw new Error(data.detail || 'Registration failed');
+    const data = await registerUser(displayName, email, password, fundPassword, code, referralCode);
+    localStorage.setItem("token", data.access_token);
+    localStorage.removeItem("nx:demo:logged_out");
+    setToken(data.access_token);
+    await refreshPortfolioData(data.access_token);
+    return data;
   };
 
-  const sendCode = async (email) => {
-    const res = await fetch(`/api/auth/send-code`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email })
-    });
-    const data = await res.json();
-    if (res.ok) return true;
-    throw new Error(data.detail || 'Failed to send code');
-  };
-
-  const logout = () => {
-    setToken(null);
-    navigate('/');
-  };
+  const sendCode = async (email) => sendVerificationCode(email);
 
   return (
-    <AuthContext.Provider value={{ token, user, loading, login, register, logout, fetchUser, sendCode }}>
+    <AuthContext.Provider
+      value={{
+        token,
+        user,
+        holdings,
+        spotOrders,
+        tradeHistory,
+        markets,
+        tickerSource,
+        loading,
+        login,
+        register,
+        logout,
+        sendCode,
+        fetchUser: refreshPortfolioData,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
 }
 
-export const useAuth = () => useContext(AuthContext);
+export function useAuth() {
+  return useContext(AuthContext);
+}

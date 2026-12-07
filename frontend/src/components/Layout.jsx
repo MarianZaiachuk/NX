@@ -1,21 +1,14 @@
-import { Outlet } from "react-router-dom";
 import BottomNav from "./BottomNav";
 
-export default function Layout() {
+export default function Layout({ children }) {
   return (
-    <main className="min-h-screen bg-app-bg text-app-text selection:bg-nx-lime/30">
-      <div 
-        className="mx-auto min-h-screen flex flex-col w-full max-w-[430px] overflow-hidden bg-app-bg px-5 relative pb-28"
-        style={{ paddingTop: 'max(env(safe-area-inset-top), 1.5rem)' }}
-      >
-        <div className="absolute top-0 left-[-100px] w-64 h-64 bg-nx-blue/10 blur-[80px] rounded-full pointer-events-none" />
-        
-        <div className="flex-1 relative z-10 flex flex-col">
-          <Outlet />
+    <div className="min-h-screen bg-app-bg text-app-text transition-colors duration-200 flex flex-col lg:flex-row">
+      <BottomNav />
+      <main className="flex-1 min-w-0 pb-24 lg:pb-10">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 lg:pt-8">
+          {children}
         </div>
-        
-        <BottomNav />
-      </div>
-    </main>
+      </main>
+    </div>
   );
 }

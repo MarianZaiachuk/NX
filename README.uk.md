@@ -1,81 +1,37 @@
-[English](README.md)
+# NX Exchange | Криптобіржа та симулятор торгівлі
 
-# NX
+[English version](./README.md)
 
-Симулятор криптобіржі на FastAPI, PostgreSQL, Celery/Redis та мобільно-орієнтованому React-інтерфейсі.
+NX Exchange є full-stack платформою для симуляції спотової торгівлі та автоматизованих стратегій, побудованою на FastAPI, SQLAlchemy 2.0, Celery, React 18, Tailwind CSS і TradingView Lightweight Charts. Застосунок поєднує бекенд із конкурентним блокуванням транзакцій, живі ринкові графіки Binance з локальним фолбеком та автономний демо-режим для GitHub Pages.
 
-**Онлайн-демо:** [marianzaiachuk.github.io/NX](https://marianzaiachuk.github.io/NX/) — статична збірка на GitHub Pages із клієнтським мок-API у `localStorage` (`VITE_DEMO_MODE=true`) та живими котируваннями з публічного API Binance.
+## Основні інженерні рішення
 
-## Архітектура
+- **Спотовий торговий рушій:** Ендпоінти `POST /api/spot/order`, `GET /api/spot/holdings` і `GET /api/spot/orders` виконують ринкові ордери BUY/SELL із блокуванням рядків `SELECT ... FOR UPDATE`, перерахунком середньої ціни входу в `spot_holdings` та збереженням журналу ордерів у `spot_orders`.
+- **Конкурентний розрахунок позицій:** Фоновий воркер (`process_expired_trades`) використовує `FOR UPDATE SKIP LOCKED` і детерміноване впорядкування блокувань користувачів за UUID, щоб уникати стану гонки та взаємоблокувань (deadlocks).
+- **Безпека бекенду:**
+  - Перевірка підписів вебхуків HMAC-SHA512 через `hmac.compare_digest` із відмовою (HTTP 503), якщо `NOWPAYMENTS_IPN_SECRET` не налаштований.
+  - Безпечний парсинг UUID із JWT `sub` (HTTP 401 замість 500) та криптографічна генерація кодів через `secrets.randbelow`.
+  - Вбудований `RateLimiter` зі ковзним вікном для `/auth/send-code` та `/auth/login`.
+  - Перевірка `SECRET_KEY` на старті в production-режимі (`validate_runtime_security`).
+- **Адаптивний інтерфейс (EN / UA, Light / Dark):** Десктопний сайдбар та мобільна нижня навігація, живі свічкові графіки Binance (`1m`, `5m`, `15m`, `1h`, `4h`), стакан ордерів, пошук ринків та кран віртуальних USDT (`+$1,000`).
+- **Автоматизовані тести та CI:** 13 інтеграційних тестів на `pytest` з `aiosqlite` та перевірка коду через `ruff` у `.github/workflows/ci.yml`.
 
-- **Бекенд (`backend/`)**: FastAPI, асинхронний SQLAlchemy + `asyncpg`, JWT-авторизація, Celery + Redis.
-- **Фронтенд (`frontend/`)**: React 18, Vite, Tailwind CSS, Framer Motion, TradingView Lightweight Charts.
+## Локальний запуск і перевірка
 
-### Робота з БД і конкурентністю
-
-Основні моделі знаходяться в `backend/app/models` (`User`, `Trade`, `Deposit`, `Withdrawal`, `KycRecord`, `GlobalSettings`). Логіка угод у `backend/app/services/trading.py`:
-
-- Під час відкриття угоди рядок користувача блокується через `SELECT ... FOR UPDATE`, списується `$9.00`, створюється угода зі статусом `IN_PROGRESS` і транзакція одразу комітиться.
-- Завершені за часом угоди щохвилини забирає воркер Celery (`trades.close_expired`) через `FOR UPDATE SKIP LOCKED`, щоб паралельні воркери не обробляли ту саму угоду двічі.
-- Для пакетних виплат рядки користувачів блокуються у відсортованому порядку UUID, щоб уникнути deadlock.
-- Параметри пулу `asyncpg`: `pool_size=20`, `max_overflow=40`, `pool_pre_ping=True`, ізоляція `READ COMMITTED`.
-
-### Основні ендпоінти
-
-- `POST /api/auth/login`, `POST /api/auth/register` — авторизація через JWT
-- `GET /api/users/me/state` — баланси, профіль і поточна/остання угода
-- `POST /api/trades/delegate` — списати `$9.00` і запустити угоду
-- `GET /api/trades/status/{trade_id}` — перевірити статус угоди
-- `POST /api/wallet/transfer`, `POST /api/wallet/deposit`, `POST /api/wallet/withdraw`, `GET /api/wallet/history`
-- `GET /api/admin/users`, `PATCH /api/admin/users/{user_id}`, `GET /api/admin/withdrawals`, `GET /api/admin/settings`
-
-## Локальний запуск
-
-Запуск PostgreSQL та Redis:
-
-```bash
-docker compose up -d db redis
-```
-
-Бекенд:
+### Бекенд тести та лінтер
 
 ```bash
 cd backend
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env
-python -m scripts.init_db
-python -m scripts.seed_demo
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+pip install -r requirements-dev.txt
+ruff check app tests
+pytest -v
 ```
 
-Воркер:
-
-```bash
-cd backend
-.venv\Scripts\activate
-celery -A app.worker.celery_app worker --beat --loglevel=info
-```
-
-Фронтенд:
+### Демо-збірка фронтенду (без запуску БД)
 
 ```bash
 cd frontend
-npm install
-copy .env.example .env
-npm run dev
+npm ci
+VITE_DEMO_MODE=true VITE_BASE_PATH=/ npm run build
+npm run preview
 ```
-
-Після запуску інтерфейс доступний на `http://localhost:5173`. Увесь стек також можна підняти командою `docker compose up -d --build`.
-
-## Збірка безсерверного демо
-
-```bash
-cd frontend
-VITE_DEMO_MODE=true VITE_BASE_PATH=/NX/ npm run build
-```
-
-## Ліцензія
-
-[MIT](LICENSE)

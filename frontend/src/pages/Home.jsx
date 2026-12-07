@@ -1,275 +1,330 @@
-import { useState, useEffect } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, Gift, LogOut, Moon, Search, Sun, Grip, Grid3X3 } from "lucide-react";
-import { asMoney } from "../lib/format.js";
-import { useAuth } from "../context/AuthContext.jsx";
-import { motion, AnimatePresence } from "framer-motion";
-import SideMenu from "../components/SideMenu.jsx";
-import TransferModal from "../components/TransferModal.jsx";
-import DepositModal from "../components/DepositModal.jsx";
-import WithdrawModal from "../components/WithdrawModal.jsx";
-
-const TARGET_SYMBOLS = {
-  "BTCUSDT": { symbol: "BTC", name: "Bitcoin", tone: "orange" },
-  "ETHUSDT": { symbol: "ETH", name: "Ethereum", tone: "blue" },
-  "TRXUSDT": { symbol: "TRX", name: "TRX/USDT", tone: "red" },
-  "ADAUSDT": { symbol: "ADA", name: "Cardano", tone: "indigo" },
-  "PAXGUSDT": { symbol: "XAUT", name: "XAUT/USDT", tone: "gold" } 
-};
-
-const toneClasses = {
-  gold: "bg-[#F5C84C] text-[#111111]",
-  orange: "bg-[#F7931A] text-app-text",
-  blue: "bg-[#627EEA] text-app-text",
-  red: "bg-[#EF476F] text-app-text",
-  indigo: "bg-[#2553D9] text-app-text",
-};
-
-function StatusBar() {
-  return (
-    <div className="flex h-11 items-center justify-center text-sm font-semibold mb-2 relative z-10">
-      <div className="flex h-8 items-center justify-center gap-2 rounded-full bg-app-bg px-5 text-app-text shadow-lg border border-app-border/5">
-        <span className="text-sm font-bold">NX</span>
-        <span className="text-xs text-nx-lime font-bold tracking-widest animate-pulse">PRO</span>
-      </div>
-    </div>
-  );
-}
+import {
+  ArrowLeftRight,
+  ArrowUpRight,
+  Search,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
+  Wallet,
+} from "lucide-react";
+import DepositModal from "../components/DepositModal";
+import Layout from "../components/Layout";
+import TransferModal from "../components/TransferModal";
+import WithdrawModal from "../components/WithdrawModal";
+import { useAuth } from "../context/AuthContext";
+import { useLanguage } from "../context/LanguageContext";
+import { claimFaucet } from "../lib/api";
+import { asMoney } from "../lib/format";
 
 export default function Home() {
-  const { user, fetchUser, logout } = useAuth();
+  const { user, holdings, markets, tickerSource, fetchUser } = useAuth();
+  const { t } = useLanguage();
   const navigate = useNavigate();
-  const [theme, setTheme] = useState(() => localStorage.getItem("nx:theme") ?? "dark");
-  const [marketData, setMarketData] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const [isDepositModalOpen, setIsDepositModalOpen] = useState(false);
-  const [isWithdrawModalOpen, setIsWithdrawModalOpen] = useState(false);
-  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
-  const [alertMsg, setAlertMsg] = useState(null);
 
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("nx:theme", theme);
-  }, [theme]);
+  const [query, setQuery] = useState("");
+  const [faucetBusy, setFaucetBusy] = useState(false);
+  const [faucetMsg, setFaucetMsg] = useState("");
+  const [isTransferOpen, setIsTransferOpen] = useState(false);
+  const [isDepositOpen, setIsDepositOpen] = useState(false);
+  const [isWithdrawOpen, setIsWithdrawOpen] = useState(false);
 
-  useEffect(() => {
-    if (fetchUser) fetchUser();
-  }, []);
-
-  const balance = user?.balance || 595.11;
-  const pnl = user?.today_profit ? parseFloat(user.today_profit) : 0.00;
-  const isPnLPositive = pnl >= 0;
-  const userId = user?.uid || "32196215";
-
-  useEffect(() => {
-    async function fetchMarkets() {
-      try {
-        const response = await fetch("https://api.binance.com/api/v3/ticker/24hr");
-        const data = await response.json();
-        
-        const filtered = data
-          .filter(ticker => Object.keys(TARGET_SYMBOLS).includes(ticker.symbol))
-          .map(ticker => {
-            const meta = TARGET_SYMBOLS[ticker.symbol];
-            return {
-              id: ticker.symbol,
-              symbol: meta.symbol,
-              name: meta.name,
-              tone: meta.tone,
-              price: parseFloat(ticker.lastPrice),
-              change: parseFloat(ticker.priceChangePercent)
-            };
-          });
-        
-        const order = ["XAUT", "BTC", "ETH", "TRX", "ADA"];
-        filtered.sort((a, b) => order.indexOf(a.symbol) - order.indexOf(b.symbol));
-        
-        setMarketData(filtered);
-      } catch (err) {
-        console.error("Failed to fetch market data", err);
-      } finally {
-        setLoading(false);
-      }
+  const priceByAsset = useMemo(() => {
+    const map = {};
+    for (const m of markets) {
+      map[m.base] = m;
     }
-    fetchMarkets();
-    
-    const interval = setInterval(fetchMarkets, 10000);
-    return () => clearInterval(interval);
-  }, []);
+    return map;
+  }, [markets]);
+
+  const holdingsMetrics = useMemo(() => {
+    let totalValue = 0;
+    const enriched = holdings.map((h) => {
+      const qty = Number(h.quantity || 0);
+      const entry = Number(h.avg_entry_price || 0);
+      const market = priceByAsset[h.asset];
+      const mark = market ? market.price : entry;
+      const value = qty * mark;
+      const cost = qty * entry;
+      const pnl = value - cost;
+      const pnlPct = cost > 0 ? (pnl / cost) * 100 : 0;
+      totalValue += value;
+      return { ...h, qty, entry, mark, value, pnl, pnlPct };
+    });
+    return { totalValue, items: enriched };
+  }, [holdings, priceByAsset]);
+
+  const spotCash = Number(user?.spot_balance || 0);
+  const vaultCash = Number(user?.balance || 0);
+  const todayProfit = Number(user?.today_profit || 0);
+  const totalEquity = spotCash + vaultCash + holdingsMetrics.totalValue;
+
+  const filteredMarkets = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return markets.slice(0, 6);
+    return markets.filter(
+      (m) =>
+        m.symbol.toLowerCase().includes(q) ||
+        m.base.toLowerCase().includes(q) ||
+        m.name.toLowerCase().includes(q)
+    );
+  }, [markets, query]);
+
+  const handleQuickFaucet = async () => {
+    setFaucetBusy(true);
+    setFaucetMsg("");
+    try {
+      await claimFaucet();
+      await fetchUser();
+      setFaucetMsg("+$1,000.00 USDT");
+      setTimeout(() => setFaucetMsg(""), 2500);
+    } catch {
+      // handled silently or via modal
+    } finally {
+      setFaucetBusy(false);
+    }
+  };
 
   return (
-    <div className="py-4 pb-20 flex flex-col h-full overflow-y-auto overflow-x-hidden hide-scrollbar">
-      <StatusBar />
-
-      {/* Top Navbar Row */}
-      <div className="flex items-center justify-between mb-6 relative z-10">
-        <button 
-          onClick={() => setIsMenuOpen(true)}
-          className="flex h-11 w-11 items-center justify-center rounded-xl bg-app-panel border border-app-border/5 text-app-text hover:bg-white/10 transition"
-        >
-          <Grid3X3 size={20} />
-        </button>
-        <div className="flex items-center gap-3">
-          <button 
-            onClick={() => navigate('/app/recommend')}
-            className="flex h-11 w-11 items-center justify-center rounded-xl bg-transparent text-nx-lime hover:bg-nx-lime/10 transition"
-          >
-            <Gift size={22} />
-          </button>
-          <button 
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-            className="flex h-11 w-11 items-center justify-center rounded-xl bg-app-panel border border-app-border/5 text-app-text hover:bg-white/10 transition"
-          >
-            {theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}
-          </button>
-          <button 
-            onClick={logout}
-            className="flex h-11 w-11 items-center justify-center rounded-xl bg-nx-loss/10 border border-nx-loss/20 text-nx-loss hover:bg-nx-loss/20 transition"
-          >
-            <LogOut size={20} />
-          </button>
-        </div>
-      </div>
-
-      {/* Search Input */}
-      <div className="mb-8 relative z-10">
-        <div className="flex items-center gap-3 bg-app-panel border border-app-border/5 rounded-2xl p-4 text-app-muted/60">
-          <Search size={20} className="text-nx-blue" />
-          <span className="text-base font-semibold">Пошук торгових пар</span>
-        </div>
-      </div>
-
-      {/* Balance Section - Raw Text */}
-      <section className="mb-10 relative z-10 px-1">
-        <div className="flex items-center justify-between mb-3">
-          <div className="text-base font-bold text-app-muted/80">
-            Загальний баланс
-          </div>
-          <div className="text-xs font-bold text-app-muted/60 bg-white/5 px-2 py-1 rounded-md">
-            ID: {userId}
-          </div>
-        </div>
-        
-        <div className="flex items-baseline gap-2 mb-4">
-          <div className="text-5xl font-black text-app-text tracking-tight">
-            {asMoney(balance)}
-          </div>
-          <div className="flex items-center gap-1 text-xl font-bold text-app-muted/60 hover:text-app-text cursor-pointer transition">
-            USD <ChevronDown size={16} />
-          </div>
-        </div>
-        
-        <div className="flex items-center gap-2 text-sm font-bold">
-          <span className="text-app-muted/60">Сьогодні:</span>
-          <span className={`px-2 py-0.5 rounded ${isPnLPositive ? "bg-nx-gain/10 text-nx-gain" : "bg-nx-loss/10 text-nx-loss"}`}>
-            {isPnLPositive ? "+" : ""}${pnl.toFixed(2)}
-          </span>
-        </div>
-
-      {/* Deposit/Withdraw Buttons */}
-        <div className="mt-8 grid grid-cols-2 gap-4">
-          <button onClick={() => setIsDepositModalOpen(true)} className="flex items-center justify-center gap-2 bg-nx-lime text-black py-3.5 rounded-xl font-bold shadow-[0_0_20px_rgba(204,255,0,0.15)] hover:shadow-[0_0_30px_rgba(204,255,0,0.3)] transition-all active:scale-95">
-            <ArrowDownToLine size={18} />
-            Депозит
-          </button>
-          <button onClick={() => setIsWithdrawModalOpen(true)} className="flex items-center justify-center gap-2 bg-app-panel text-app-text border border-app-border/10 py-3.5 rounded-xl font-bold hover:bg-white/5 transition-all active:scale-95">
-            <ArrowUpFromLine size={18} />
-            Вивід
-          </button>
-        </div>
-      </section>
-
-      {/* Market Data */}
-      <section className="relative z-10 px-1">
-        <h2 className="text-xl font-bold mb-4">Головні монети</h2>
-        
-        {loading && marketData.length === 0 ? (
-          <div className="text-center py-10 text-app-muted/40 animate-pulse font-medium">
-            Завантаження ринків...
-          </div>
-        ) : (
-          <div className="flex flex-col">
-            {marketData.map((market) => {
-              const positive = market.change >= 0;
-              return (
-                <div 
-                  key={market.id} 
-                  className="grid grid-cols-[1fr_auto_auto] items-center gap-3 py-4 border-b border-app-border/5 last:border-0 hover:bg-white/[0.02] transition-colors rounded-xl px-2 -mx-2 cursor-pointer"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-black shadow-lg ${
-                        toneClasses[market.tone]
-                      }`}
-                    >
-                      {market.symbol.slice(0, 2)}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-base font-bold text-app-text">{market.symbol}</div>
-                      <div className="truncate text-sm text-app-muted/60 font-medium">{market.name}</div>
-                    </div>
-                  </div>
-                  
-                  <div className="text-right text-base font-bold tracking-tight">
-                    ${market.price < 1 ? market.price.toFixed(5) : asMoney(market.price)}
-                  </div>
-                  
-                  <div
-                    className={`flex h-9 w-[84px] items-center justify-center rounded-lg text-sm font-bold shadow-lg ml-2 ${
-                      positive ? "bg-nx-gain/20 text-nx-gain border border-nx-gain/20" : "bg-nx-loss/20 text-nx-loss border border-nx-loss/20"
-                    }`}
-                  >
-                    {positive ? "+" : ""}{market.change.toFixed(2)}%
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      <SideMenu 
-        isOpen={isMenuOpen} 
-        onClose={() => setIsMenuOpen(false)} 
-        onOpenTransferModal={() => setIsTransferModalOpen(true)}
-        onShowAlert={(type, msg) => setAlertMsg({ type, msg })}
-      />
-
-      <TransferModal isOpen={isTransferModalOpen} onClose={() => setIsTransferModalOpen(false)} />
-
-      {/* Custom Alert Modal */}
-      <AnimatePresence>
-        {alertMsg && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-app-bg/60 backdrop-blur-sm p-4">
-            <motion.div 
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.9 }}
-              className="bg-app-panel border border-app-border/10 rounded-3xl w-full max-w-xs p-6 text-center shadow-2xl relative"
-            >
-              <div className={`mx-auto w-16 h-16 rounded-full mb-4 flex items-center justify-center ${alertMsg.type === 'success' ? 'bg-nx-gain/20 text-nx-gain' : 'bg-nx-loss/20 text-nx-loss'}`}>
-                {alertMsg.type === 'success' ? (
-                  <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                ) : (
-                  <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                )}
+    <Layout>
+      <div className="space-y-6">
+        {/* Hero Portfolio Header */}
+        <section className="bg-app-panel border border-app-border/10 rounded-3xl p-6 sm:p-8 shadow-subtle">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+            <div className="space-y-2">
+              <div className="text-xs font-medium uppercase tracking-wider text-app-muted">
+                {t.home.eyebrow}
               </div>
-              <h3 className="text-xl font-bold mb-2">{alertMsg.type === 'success' ? 'Успіх!' : 'Помилка'}</h3>
-              <p className="text-app-muted/80 text-sm mb-6">{alertMsg.msg}</p>
-              <button 
-                onClick={() => setAlertMsg(null)}
-                className="w-full bg-white/10 hover:bg-white/20 text-app-text font-bold py-3 rounded-xl transition-colors"
-              >
-                Закрити
-              </button>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+              <div className="text-4xl sm:text-5xl font-semibold tracking-tight tabular-nums text-app-text">
+                ${asMoney(totalEquity)}
+              </div>
+              <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-app-surface border border-app-border/10 text-app-text tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-nx-blue" />
+                  {t.home.spotCash}: ${asMoney(spotCash)}
+                </span>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-app-surface border border-app-border/10 text-app-text tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-nx-gain" />
+                  {t.home.strategyVault}: ${asMoney(vaultCash)}
+                </span>
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-app-surface border border-app-border/10 text-app-text tabular-nums">
+                  {t.home.holdingsValue}: ${asMoney(holdingsMetrics.totalValue)}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-app-border/10 tabular-nums font-medium ${
+                    todayProfit >= 0 ? "bg-nx-gain/10 text-nx-gain" : "bg-nx-loss/10 text-nx-loss"
+                  }`}
+                >
+                  {t.home.strategyProfitToday}: {todayProfit >= 0 ? "+" : ""}${asMoney(todayProfit)}
+                </span>
+              </div>
+            </div>
 
-      <DepositModal isOpen={isDepositModalOpen} onClose={() => setIsDepositModalOpen(false)} />
-      <WithdrawModal isOpen={isWithdrawModalOpen} onClose={() => setIsWithdrawModalOpen(false)} />
-    </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => navigate("/app/trade")}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-nx-blue text-white text-sm font-semibold hover:opacity-90 transition-opacity"
+              >
+                <span>{t.actions.tradeNow}</span>
+                <ArrowUpRight size={15} />
+              </button>
+
+              <button
+                type="button"
+                disabled={faucetBusy}
+                onClick={handleQuickFaucet}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-app-surface border border-app-border/10 text-sm font-medium text-app-text hover:bg-app-surfaceAlt transition-colors disabled:opacity-50"
+              >
+                <Sparkles size={15} className="text-nx-blue" />
+                <span>{faucetMsg || t.actions.claimFaucet}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsTransferOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-app-surface border border-app-border/10 text-sm font-medium text-app-text hover:bg-app-surfaceAlt transition-colors"
+              >
+                <ArrowLeftRight size={15} />
+                <span>{t.actions.transfer}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsWithdrawOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-app-surface border border-app-border/10 text-sm font-medium text-app-text hover:bg-app-surfaceAlt transition-colors"
+              >
+                <Wallet size={15} />
+                <span>{t.actions.withdraw}</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Watchlist + Holdings Two-Column Workspace */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Left: Interactive Market Watchlist */}
+          <section className="lg:col-span-7 bg-app-panel border border-app-border/10 rounded-3xl p-6 shadow-subtle space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-semibold tracking-tight text-app-text">
+                  {t.home.marketMovers}
+                </h2>
+                <span
+                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+                    tickerSource === "live"
+                      ? "bg-nx-gain/10 text-nx-gain"
+                      : "bg-app-surface border border-app-border/10 text-app-muted"
+                  }`}
+                >
+                  {tickerSource === "live" ? t.home.liveFeed : t.home.offlineFeed}
+                </span>
+              </div>
+
+              <div className="relative w-full sm:w-64">
+                <Search
+                  size={15}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-app-muted pointer-events-none"
+                />
+                <input
+                  type="text"
+                  data-testid="overview-search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t.home.searchPlaceholder}
+                  className="w-full bg-app-surface border border-app-border/10 rounded-xl pl-9 pr-3 py-2 text-xs text-app-text placeholder:text-app-muted focus:outline-none focus:ring-2 focus:ring-nx-blue/30"
+                />
+              </div>
+            </div>
+
+            <div className="divide-y divide-app-border/10">
+              {filteredMarkets.length === 0 ? (
+                <div className="py-10 text-center text-sm text-app-muted">{t.markets.noMatches}</div>
+              ) : (
+                filteredMarkets.map((item) => {
+                  const positive = item.change24h >= 0;
+                  return (
+                    <button
+                      key={item.symbol}
+                      type="button"
+                      onClick={() => navigate(`/app/trade?symbol=${item.symbol}`)}
+                      className="w-full py-3.5 px-2 -mx-2 rounded-xl hover:bg-app-surface transition-colors flex items-center justify-between gap-4 text-left"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-app-surface border border-app-border/10 flex items-center justify-center font-semibold text-xs text-app-text shrink-0">
+                          {item.base}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-app-text truncate">
+                            {item.base} <span className="text-app-muted font-normal">/ USDT</span>
+                          </div>
+                          <div className="text-xs text-app-muted truncate">{item.name}</div>
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <div className="text-sm font-mono font-semibold tabular-nums text-app-text">
+                          ${asMoney(item.price, item.price >= 100 ? 2 : 4)}
+                        </div>
+                        <div
+                          className={`inline-flex items-center gap-0.5 text-xs font-medium tabular-nums ${
+                            positive ? "text-nx-gain" : "text-nx-loss"
+                          }`}
+                        >
+                          {positive ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
+                          <span>
+                            {positive ? "+" : ""}
+                            {item.change24h.toFixed(2)}%
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Right: Open Holdings & Strategy Snapshot */}
+          <section className="lg:col-span-5 bg-app-panel border border-app-border/10 rounded-3xl p-6 shadow-subtle flex flex-col justify-between space-y-5">
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-semibold tracking-tight text-app-text">
+                  {t.home.topHoldings}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => navigate("/app/trade")}
+                  className="text-xs font-medium text-nx-blue hover:underline"
+                >
+                  {t.home.viewAll}
+                </button>
+              </div>
+
+              {holdingsMetrics.items.length === 0 ? (
+                <div className="py-10 text-center text-sm text-app-muted bg-app-surface border border-app-border/10 rounded-2xl px-4">
+                  {t.home.noHoldings}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {holdingsMetrics.items.map((h) => {
+                    const gain = h.pnl >= 0;
+                    return (
+                      <button
+                        key={h.asset}
+                        type="button"
+                        onClick={() => navigate(`/app/trade?symbol=${h.asset}USDT`)}
+                        className="w-full p-3.5 rounded-2xl bg-app-surface border border-app-border/10 hover:bg-app-surfaceAlt transition-colors flex items-center justify-between gap-3 text-left"
+                      >
+                        <div>
+                          <div className="text-sm font-semibold text-app-text">{h.asset}</div>
+                          <div className="text-xs font-mono tabular-nums text-app-muted">
+                            {h.qty.toFixed(4)} @ ${asMoney(h.entry, h.entry >= 100 ? 2 : 4)}
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-sm font-mono font-semibold tabular-nums text-app-text">
+                            ${asMoney(h.value)}
+                          </div>
+                          <div
+                            className={`text-xs font-mono tabular-nums ${
+                              gain ? "text-nx-gain" : "text-nx-loss"
+                            }`}
+                          >
+                            {gain ? "+" : ""}
+                            {h.pnlPct.toFixed(2)}%
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 rounded-2xl bg-app-surface border border-app-border/10 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs text-app-muted">{t.home.strategyVault}</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-app-text">
+                  ${asMoney(vaultCash)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate("/app/trade?tab=strategy")}
+                className="px-3.5 py-2 rounded-xl bg-app-panel border border-app-border/10 text-xs font-semibold text-nx-blue hover:bg-app-border/5 transition-colors"
+              >
+                {t.trade.strategyTab}
+              </button>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <TransferModal isOpen={isTransferOpen} onClose={() => setIsTransferOpen(false)} />
+      <DepositModal isOpen={isDepositOpen} onClose={() => setIsDepositOpen(false)} />
+      <WithdrawModal isOpen={isWithdrawOpen} onClose={() => setIsWithdrawOpen(false)} />
+    </Layout>
   );
 }

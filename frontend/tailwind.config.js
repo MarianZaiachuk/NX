@@ -1,40 +1,49 @@
 /** @type {import('tailwindcss').Config} */
 export default {
   darkMode: "class",
-  content: ["./index.html", "./src/**/*.{js,jsx}"],
+  content: ["./index.html", "./src/**/*.{js,ts,jsx,tsx}"],
   theme: {
     extend: {
       colors: {
-        nx: {
-          lightBg: "#FFFFFF",
-          lightSurface: "#F8FBFA",
-          lightText: "#111111",
-          lightPanel: "#1C1C1E",
-          darkBg: "#111111",
-          darkSurface: "#0B0F19",
-          darkPanel: "#1C1C1E",
-          blue: "#3882F6",
-          lime: "#CCFF00",
-          gain: "#32C776",
-          loss: "#EF476F",
-        },
         app: {
-          bg: "rgb(var(--color-bg) / <alpha-value>)",
-          surface: "rgb(var(--color-surface) / <alpha-value>)",
-          panel: "rgb(var(--color-panel) / <alpha-value>)",
-          text: "rgb(var(--color-text) / <alpha-value>)",
-          muted: "rgb(var(--color-muted) / <alpha-value>)",
-          border: "rgb(var(--color-border) / <alpha-value>)",
+          bg: "rgb(var(--nx-bg) / <alpha-value>)",
+          surface: "rgb(var(--nx-surface) / <alpha-value>)",
+          surfaceAlt: "rgb(var(--nx-surface-alt) / <alpha-value>)",
+          panel: "rgb(var(--nx-panel) / <alpha-value>)",
+          text: "rgb(var(--nx-text) / <alpha-value>)",
+          secondary: "rgb(var(--nx-text-secondary) / <alpha-value>)",
+          muted: "rgb(var(--nx-text-muted) / <alpha-value>)",
+          border: "rgb(var(--nx-border) / <alpha-value>)",
         },
-      },
-      boxShadow: {
-        glow: "0 0 0 1px rgba(204, 255, 0, 0.22), 0 18px 40px rgba(0, 0, 0, 0.26)",
+        nx: {
+          blue: "rgb(var(--nx-accent) / <alpha-value>)",
+          gain: "rgb(var(--nx-gain) / <alpha-value>)",
+          loss: "rgb(var(--nx-loss) / <alpha-value>)",
+          warning: "rgb(var(--nx-warning) / <alpha-value>)",
+        },
       },
       fontFamily: {
-        sans: ["Inter", "ui-sans-serif", "system-ui", "Segoe UI", "sans-serif"],
+        sans: [
+          "-apple-system",
+          "BlinkMacSystemFont",
+          '"SF Pro Display"',
+          '"SF Pro Text"',
+          '"Inter"',
+          "system-ui",
+          "sans-serif",
+        ],
+        mono: ['"SF Mono"', "ui-monospace", "SFMono-Regular", "Menlo", "monospace"],
+      },
+      borderRadius: {
+        "2xl": "16px",
+        "3xl": "22px",
+      },
+      boxShadow: {
+        subtle: "0 1px 2px rgba(0, 0, 0, 0.04)",
+        card: "0 4px 20px rgba(0, 0, 0, 0.05)",
+        sheet: "0 18px 48px rgba(0, 0, 0, 0.16)",
       },
     },
   },
   plugins: [],
 };
-
